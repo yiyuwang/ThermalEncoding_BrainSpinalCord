@@ -1,0 +1,473 @@
+#!/usr/bin/env python
+
+'''
+functions for running RSA analysis
+
+Yiyu Wang 2025/03/27
+'''
+
+import os
+
+import glob
+import nibabel as nib
+import numpy as np
+import pandas as pd
+import copy
+
+import nilearn
+from nilearn.masking import apply_mask
+from nilearn import plotting
+from nilearn.image import math_img
+from nilearn.masking import apply_mask
+from nilearn.input_data import NiftiMasker
+from scipy.stats import norm
+
+from scipy import stats
+from scipy.spatial.distance import pdist, squareform
+import statsmodels.formula.api as smf
+
+import seaborn as sns
+import matplotlib.pyplot as plt
+import pickle
+
+
+# load up pain rating
+def extract_pain_rating(s, trial_num):
+    pain_rating_df = pd.read_csv('Data/pain_ratings_trialwise.csv')
+    pain_rating = pain_rating_df.loc[trial_num-1, s]
+    
+    return pain_rating
+
+def scale_ratings(row):
+    return row['pain_rating'] / 10
+
+
+def tertile_pain_rating(rating):
+    """
+    Convert pain rating (0-10) into three groups:
+    0-3 -> 1
+    4-6 -> 2
+    7-10 -> 3
+    """
+    if 0 <= rating <= 3:
+        return 1
+    elif 4 <= rating <= 6:
+        return 2
+    elif 7 <= rating <= 10:
+        return 3
+    else:
+        raise ValueError("Rating must be between 0 and 10")
+
+
+def get_activity_RSMs(roi_data):
+    activity_RSMs = []
+    for s in roi_data.subject.unique():
+        sub_data = roi_data[roi_data.subject == s]
+        sub_data.drop(columns=['subject', 'temperature', 'trial', 'pain_rating'], inplace=True)
+        # similarity trial-wise activity patterns
+        activity_RSMs.append(sub_data.transpose().corr())
+    return activity_RSMs
+
+def get_temperature_RSMs(roi_data, which_diff='categorical'):
+    temperature_RSMs = []
+    for s in roi_data.subject.unique():
+        sub_data = roi_data[roi_data.subject == s]
+        if which_diff == 'categoricavl':
+            temperature_RSM = 1 - (squareform(pdist(sub_data[['temperature']]) > 0).astype(np.int_))
+        elif which_diff == 'continuous': # scale to 0, 0.5, 1
+            temperature_RSM = 1 - (squareform(pdist(sub_data[['temperature']])))/2
+        temperature_RSMs.append(temperature_RSM)
+        
+    return temperature_RSMs 
+
+
+def get_pain_RSMs(roi_data, metric='euclidean', scale = '01'):
+    pain_RSMs = []
+    for s in roi_data.subject.unique():
+        sub_data = roi_data[roi_data.subject == s]
+        if scale == 'raw':
+            sub_data.loc[:,'pain_rating'] = sub_data['pain_rating']
+            pain_RSM = 1 - (squareform(pdist(sub_data[['pain_rating']], metric=metric)))
+        elif scale == '01':
+            sub_data.loc[:,'pain_rating'] = sub_data.apply(scale_ratings, axis=1)
+            pain_RSM = 1 - (squareform(pdist(sub_data[['pain_rating']], metric=metric)))
+        elif scale == 'tertile':
+            sub_data.loc[:,'pain_rating'] = sub_data['pain_rating'].apply(tertile_pain_rating)
+            pain_RSM = 1 - (squareform(pdist(sub_data[['pain_rating']], metric=metric)))/2    
+        
+        pain_RSMs.append(pain_RSM) 
+    return pain_RSMs
+
+
+# load up condition (temperature)
+def extract_temperature(trial_num):
+    condition_df = pd.read_csv('Data/temperature_trials_order.csv')
+    temperature = condition_df.loc[trial_num-1, 'trial']
+    return temperature
+
+
+def process_roi(i, roi, atlas_img, subjects_list, firstlevel_dir, save_dir):
+    print(f'Processing {i} {roi}...')
+    roi_mask = math_img(f'img == {i+1}', img=atlas_img)
+
+    df_list = []
+    for s in subjects_list:
+        for func_path in sorted(glob.glob(f"{firstlevel_dir}/*{s}*stat-z*.nii.gz")):
+            reg = func_path.split('reg-')[-1].split('.nii')[0]
+            pain_rating = extract_pain_rating(s, int(reg))
+            temperature = extract_temperature(int(reg))
+
+            func_img = nib.load(func_path)
+
+            # apply roi mask to func_img
+            roi_masked_data = apply_mask(func_img, roi_mask)
+            # reduce integer size to be more memory efficient
+            roi_masked_data = roi_masked_data.astype(np.float16)
+            # create df such that each column is a voxel
+            roi_masked_df = pd.DataFrame(roi_masked_data).T
+            roi_masked_df.columns = [f'{roi}_{c}' for c in range(len(roi_masked_data))]
+            # add the behavioral information
+            roi_masked_df['subject'] = s
+            roi_masked_df['trial'] = reg
+            roi_masked_df['pain_rating'] = pain_rating
+            roi_masked_df['temperature'] = temperature
+            df_list.append(roi_masked_df)
+ 
+    roi_masked_data_df = pd.concat(df_list, axis=0, ignore_index=True)
+    
+    # save
+    roi_masked_data_df.to_csv(f'{save_dir}/roi-{roi}_data.csv', index=False)
+
+
+def plot_RSMs(roi_name, save_dir, which_temp_difference='categorical', group=False, rating_scale='tertile'):
+
+    roi_data = pd.read_csv(f'{save_dir}/roi-{roi_name}_data.csv')
+    activity_RSMs = get_activity_RSMs(roi_data)
+    temperature_RSMs = get_temperature_RSMs(roi_data, which_diff=which_temp_difference)
+    pain_RSMs = get_pain_RSMs(roi_data, scale=rating_scale)
+
+    if group:
+        this_activity_RSM = np.mean(activity_RSMs, axis=0)
+        this_pain_RSM = np.mean(pain_RSMs, axis=0)
+        this_temperature_RSM = np.mean(temperature_RSMs, axis=0)
+    else:
+        this_activity_RSM = activity_RSMs[-2]
+        this_pain_RSM = pain_RSMs[-2]
+        this_temperature_RSM = temperature_RSMs[-2]
+
+    fig, axes = plt.subplots(1, 3, figsize=(12,3), gridspec_kw={'wspace':0.2})
+
+    for count in [0, 1, 2]:
+        if count == 0: 
+            sub_RSM, title = this_temperature_RSM, 'Temperature'
+        elif count == 1: 
+            sub_RSM, title = this_pain_RSM, 'Pain Rating'
+        elif count == 2:    
+            sub_RSM, title = this_activity_RSM, 'Neural Activity'               
+
+        plt.axes(axes[count])
+        sns.heatmap(sub_RSM, square=True, cmap="mako")
+        plt.ylim(24,0)
+        plt.title(title, fontsize=20)
+    # save
+    plt.savefig(f'{save_dir}/temperature-{which_temp_difference}_{roi_name}_RSMs.png', bbox_inches='tight')
+    plt.show()
+
+def rsa(roi, df, subjects_list, save_dir, which_temp_difference='categorical', which_fmri = 'beta', metric='euclidean', connectivity_type = 'positive', rating_scale='tertile'):
+    if which_fmri == 'beta':
+        roi_data = pd.read_csv(f'{save_dir}/roi-{roi}_data.csv')
+        activity_RSMs = get_activity_RSMs(roi_data)
+        temperature_RSMs = get_temperature_RSMs(roi_data, which_diff=which_temp_difference)
+        pain_RSMs = get_pain_RSMs(roi_data, metric=metric, scale=rating_scale)
+    elif which_fmri == 'connectivity':
+        activity_RSMs = get_connectivity_RSMs(df, metric=metric)
+        temperature_RSMs = get_temperature_RSMs(df, which_diff=which_temp_difference)
+        pain_RSMs = get_pain_RSMs(df, metric=metric, scale=rating_scale)
+
+
+    rsa_df = pd.DataFrame(index=range(len(subjects_list)*3), columns=['subject','predictor','beta'])
+    row_idx = 0
+
+    for s_idx, s in enumerate(subjects_list):
+        sub_activity = np.array(activity_RSMs[s_idx])
+        l_idx = np.tril_indices(sub_activity.shape[0], k=-1)
+        sub_activity = sub_activity[l_idx]
+
+        # model RSMs
+        sub_temperature = np.array(temperature_RSMs[s_idx][l_idx])
+        sub_pain = np.array(pain_RSMs[s_idx][l_idx])
+
+        # run multiple regression
+        model_data = pd.DataFrame({'y':sub_activity,
+                                  'temperature':sub_temperature,
+                                  'pain':sub_pain})
+        results = smf.ols(formula='y ~ temperature*pain', data=model_data).fit()
+        betas = results.summary().tables[1].as_html()
+        betas = pd.read_html(betas, header=0, index_col=0)[0].drop(index='Intercept')
+
+        
+        X = model_data[['temperature', 'pain']]
+        # add results to rsa_df:
+        rsa_df.loc[row_idx:(row_idx+betas.shape[0]-1),'subject'] = s
+        rsa_df.loc[row_idx:(row_idx+betas.shape[0]-1),'predictor'] = betas.index.tolist()
+        rsa_df.loc[row_idx:(row_idx+betas.shape[0]-1),'beta'] = betas.coef.tolist()
+        row_idx = row_idx+betas.shape[0]
+
+    rsa_df.beta = rsa_df.beta.astype('float')
+    rsa_df['roi'] = roi
+
+
+
+    return rsa_df
+
+
+def rsa_mixedlm(df, subjects_list, save_dir, which_temp_difference='categorical', which_fmri = 'beta', metric='euclidean', connectivity_type = 'positive'):
+    if which_fmri == 'beta':
+        # roi_data = pd.read_csv(f'{save_dir}/roi-{roi}_data.csv')
+        roi_data = df
+        activity_RSMs = get_activity_RSMs(roi_data)
+        temperature_RSMs = get_temperature_RSMs(roi_data, which_diff=which_temp_difference)
+        pain_RSMs = get_pain_RSMs(roi_data, metric=metric)
+    elif which_fmri == 'connectivity':
+        activity_RSMs = get_connectivity_RSMs(df, metric=metric)
+        temperature_RSMs = get_temperature_RSMs(df, which_diff=which_temp_difference)
+        pain_RSMs = get_pain_RSMs(df, metric=metric)
+
+
+
+    model_data_list = []
+    for s_idx, s in enumerate(subjects_list):
+        sub_activity = np.array(activity_RSMs[s_idx])
+        l_idx = np.tril_indices(sub_activity.shape[0], k=-1)
+        sub_activity = sub_activity[l_idx]
+
+        # model RSMs
+        sub_temperature = np.array(temperature_RSMs[s_idx][l_idx])
+        sub_pain = np.array(pain_RSMs[s_idx][l_idx])
+
+        # run multiple regression
+        model_data = pd.DataFrame({'y':sub_activity,
+                                  'temperature':sub_temperature,
+                                  'pain':sub_pain,
+                                  'subject': s})
+        model_data_list.append(model_data)
+    rsa_df = pd.concat(model_data_list)
+    results = smf.mixedlm(formula='y ~ temperature*pain', data=rsa_df, groups=rsa_df['subject']).fit()
+
+    return rsa_df, results
+
+
+def rsa_simple_model_comparison(df, subjects_list, which_temp_difference='categorical', which_fmri = 'beta', metric='euclidean', save_dir = None, roi = "b'7Networks_LH_SomMot_1'", rating_scale='tertile'):
+    if which_fmri == 'beta':
+        roi_data = pd.read_csv(f'{save_dir}/roi-{roi}_data.csv')
+        activity_RSMs = get_activity_RSMs(roi_data)
+        temperature_RSMs = get_temperature_RSMs(roi_data, which_diff=which_temp_difference)
+        pain_RSMs = get_pain_RSMs(roi_data, metric=metric, scale=rating_scale)
+    elif which_fmri == 'connectivity':
+        activity_RSMs = get_connectivity_RSMs(df, metric=metric)
+        temperature_RSMs = get_temperature_RSMs(df, which_diff=which_temp_difference)
+        pain_RSMs = get_pain_RSMs(df, metric=metric, scale=rating_scale)
+
+    rsa_df = pd.DataFrame(index=range(len(subjects_list)*2), columns=['subject','predictor','beta'])
+    row_idx = 0
+
+    for s_idx, s in enumerate(subjects_list):
+        sub_activity = np.array(activity_RSMs[s_idx])
+        l_idx = np.tril_indices(sub_activity.shape[0], k=-1)
+        sub_activity = sub_activity[l_idx]
+
+        # model RSMs
+        sub_temperature = np.array(temperature_RSMs[s_idx][l_idx])
+        sub_pain = np.array(pain_RSMs[s_idx][l_idx])
+
+        # run multiple regression
+        model_data = pd.DataFrame({'y':sub_activity,
+                                  'temperature':sub_temperature,
+                                  'pain':sub_pain})
+        results = smf.ols(formula='y ~ temperature', data=model_data).fit()
+        betas_temp = results.summary().tables[1].as_html()
+        betas_temp = pd.read_html(betas_temp, header=0, index_col=0)[0].drop(index='Intercept')
+
+        # add results to rsa_df:
+        rsa_df.loc[row_idx:(row_idx+betas_temp.shape[0]-1),'subject'] = s
+        rsa_df.loc[row_idx:(row_idx+betas_temp.shape[0]-1),'predictor'] = betas_temp.index.tolist()
+        rsa_df.loc[row_idx:(row_idx+betas_temp.shape[0]-1),'beta'] = betas_temp.coef.tolist()
+        rsa_df.loc[row_idx:(row_idx+betas_temp.shape[0]-1),'rsquared'] = results.rsquared
+        rsa_df.loc[row_idx:(row_idx+betas_temp.shape[0]-1),'aic'] = results.aic
+        row_idx = row_idx+betas_temp.shape[0]
+
+
+        results = smf.ols(formula='y ~ pain', data=model_data).fit()
+        betas_pain = results.summary().tables[1].as_html()
+        betas_pain = pd.read_html(betas_pain, header=0, index_col=0)[0].drop(index='Intercept')
+
+        # add results to rsa_df:
+        rsa_df.loc[row_idx:(row_idx+betas_pain.shape[0]-1),'subject'] = s
+        rsa_df.loc[row_idx:(row_idx+betas_pain.shape[0]-1),'predictor'] = betas_pain.index.tolist()
+        rsa_df.loc[row_idx:(row_idx+betas_pain.shape[0]-1),'beta'] = betas_pain.coef.tolist()
+        rsa_df.loc[row_idx:(row_idx+betas_pain.shape[0]-1),'rsquared'] = results.rsquared
+        rsa_df.loc[row_idx:(row_idx+betas_pain.shape[0]-1),'aic'] = results.aic
+        row_idx = row_idx+betas_pain.shape[0]
+
+        # also get the model fit
+        # rsa_df.loc[row_idx:(row_idx+1),'model_fit'] = results.fittedvalues
+
+    rsa_df.beta = rsa_df.beta.astype('float')
+    if which_fmri == 'beta':
+        rsa_df['roi'] = f"{roi}"
+
+    return rsa_df
+
+# post hoc t-test
+def significant_ttest_df_to_nii(significant_rois, nroi, predictor, which_temp_difference, save_dir):
+    if nroi == 4:
+        atlas = pickle.load(open(f'spinalcord_quadrant_merged.pkl', 'rb'))
+    else:
+        atlas = pickle.load(open(f'schaefer{nroi}_pauli_merged.pkl', 'rb'))
+    reformated_labels = [f"{l}" for l in atlas['labels']]
+    significant_rois = significant_rois.roi.tolist()
+    print(f'Plotting {len(significant_rois)} significant ROIs...')
+    roi_idex = [reformated_labels.index(roi) for roi in significant_rois]
+    print(roi_idex)
+    sig_mask = atlas['map']
+    # select significant rois using roi_index
+    sig_mask_data = sig_mask.get_fdata()
+    sig_mask_data[~np.isin(sig_mask_data, roi_idex)] = 0
+    sig_mask_data[sig_mask_data > 0] = 1
+    sig_mask = nib.Nifti1Image(sig_mask_data, sig_mask.affine)
+    # save 
+    nib.save(sig_mask, f'{save_dir}/group_rsa_mask_task-{predictor}_temperature-{which_temp_difference}.nii.gz')
+    plotting.plot_roi(sig_mask, draw_cross=False, colorbar=True, title=f'Significant ROIs for {predictor}',view_type='contours')
+    plt.show()
+
+    return sig_mask
+
+def make_bar_plot_roi(plot_df, tests, which_temp_difference, my_roi, save_dir, which_p = 'p-bonf'):
+    plt.figure(figsize=(5.5,2.5))
+    plt.axvline(x=0, color='k')
+    sns.barplot(data=plot_df, y='predictor', x='beta', 
+                palette='Set2',alpha=.8)
+    sns.stripplot(data=plot_df, y='predictor', x='beta', 
+                palette='Set2',zorder=0,alpha=.6)
+    plt.title(f'{my_roi}', fontsize=18, y=1.05)
+    plt.ylabel('')
+    plt.xlabel('Beta',fontsize=16)
+    plt.yticks(fontsize=13)
+    plt.xticks(fontsize=12)
+
+    # add '*'
+    # using plot_df values for location of *
+    for i in range(tests.shape[0]):
+        symbol=''
+        if tests[which_p][i] < .05:
+            symbol = '*'
+        predictor = tests.loc[i, 'predictor']
+        max_beta = np.max(plot_df['beta'])
+        plt.text(max_beta + .05, i+.2, symbol, 
+                size=20, ha="center", weight='semibold')
+    # save
+    plt.savefig(f'{save_dir}/group_rsa_temperature-{which_temp_difference}_roi-{my_roi}.png', bbox_inches='tight')
+    plt.show()
+
+
+
+def preprocess_connectivity_data(brain, spine, connectivity_type = 'positive'):
+
+    # correlate the v0, v1, v2, v3, v4 between brain and spine for each row
+    df = pd.DataFrame(columns=['subject', 'event', 'correlation', 'temperature', 'pain_rating'])
+
+    for s in spine.subject.unique():
+        spine_sub = spine[spine.subject == s]
+        brain_sub = brain[brain.subject == s]
+
+        for e in spine_sub.event.unique(): 
+            corr = np.corrcoef(spine_sub.loc[spine_sub.event==e, ['v0', 'v1', 'v2', 'v3', 'v4']], brain_sub.loc[brain_sub.event==e, ['v0', 'v1', 'v2', 'v3', 'v4']])[0, 1]
+            if connectivity_type == 'positive':
+            # if connectivity is negative, set to 0
+                if corr < 0:
+                    corr = float(0)
+            new_row = {'subject': s, 'event': e, 'correlation': corr}
+            df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
+
+
+    df['event'] = df['event']+1
+    df['temperature']= df['event'].apply(extract_temperature)
+    df['pain_rating'] = df[['subject','event']].apply(lambda x: extract_pain_rating(x['subject'], x['event']), axis=1)
+    # rename event to trial
+    df = df.rename(columns={'event': 'trial'})
+    return df
+
+def get_connectivity_RSMs(roi_data, metric = 'euclidean'):
+    corr_RSMs = []
+    for s in roi_data.subject.unique():
+        sub_data = roi_data[roi_data.subject == s]
+        corr_RSM = 1- squareform(pdist(sub_data[['correlation']], metric=metric))
+        corr_RSMs.append(corr_RSM) 
+    return corr_RSMs
+
+def plot_RSMs_withConnectivity(df, save_dir, which_temp_difference='categorical', group=False, id =0, rating_scale='tertile'):
+    activity_RSMs = get_connectivity_RSMs(df)
+    temperature_RSMs = get_temperature_RSMs(df, which_diff=which_temp_difference)
+    pain_RSMs = get_pain_RSMs(df, scale=rating_scale)
+
+    if group:
+        this_activity_RSM = np.mean(activity_RSMs, axis=0)
+        this_pain_RSM = np.mean(pain_RSMs, axis=0)
+        this_temperature_RSM = np.mean(temperature_RSMs, axis=0)
+    else:
+        this_activity_RSM = activity_RSMs[id]
+        this_pain_RSM = pain_RSMs[id]
+        this_temperature_RSM = temperature_RSMs[id]
+
+    fig, axes = plt.subplots(1, 3, figsize=(12,3), gridspec_kw={'wspace':0.2})
+
+    for count in [0, 1, 2]:
+        if count == 0: 
+            sub_RSM, title = this_pain_RSM, 'Pain Rating'
+        elif count == 1: 
+            sub_RSM, title = this_temperature_RSM, 'Temperature'
+        elif count == 2:    
+            sub_RSM, title = this_activity_RSM, 'brain-spinal cord connectivity'
+
+        plt.axes(axes[count])
+        sns.heatmap(sub_RSM, square=True, cmap="mako")
+        plt.ylim(24,0)
+        plt.title(title, fontsize=20)
+    # save
+    plt.savefig(f'{save_dir}/temperature-{which_temp_difference}_brain_sc_connectivity_RSMs.png', bbox_inches='tight')
+    plt.show()
+
+
+def make_bar_plot(rsa_df, tests):
+    plot_df = rsa_df.copy()
+    plt.figure(figsize=(5.5,2.5))
+    plt.axvline(x=0, color='k')
+    sns.barplot(data=plot_df, y='predictor', x='beta', 
+                palette='Set2',alpha=.8)
+    sns.stripplot(data=plot_df, y='predictor', x='beta', 
+                palette='Set2',zorder=0,alpha=.6)
+    plt.title(f'connectivity', fontsize=18, y=1.05)
+    plt.ylabel('')
+    plt.xlabel('Beta',fontsize=16)
+    plt.yticks(fontsize=13)
+    plt.xticks(fontsize=12)
+
+    # add '*'
+    # using plot_df values for location of *
+    for i in range(tests.shape[0]):
+        symbol=''
+        if tests['p-val'][i] < .05:
+            symbol = '*'
+        predictor = tests.loc[i, 'predictor']
+        max_beta = np.max(plot_df['beta'])
+        plt.text(max_beta + .05, i+.2, symbol, 
+                size=20, ha="center", weight='semibold')
+    # save
+    # plt.savefig(f'{save_dir}/group_rsa_temperature-{which_temp_difference}_roi-{my_roi}.png', bbox_inches='tight')
+    plt.show()
+
+def parcellate_timeseries(s, masker, brain_res4d_dir, save_dir):
+    fmri_data = nib.load(brain_res4d_dir.format(sub=s))
+    parcellated_data = masker.fit_transform(fmri_data)
+    time_series = pd.DataFrame(parcellated_data, columns=masker.labels)
+    time_series.to_csv(f"{save_dir}/{s}_time_series.csv", index=False)

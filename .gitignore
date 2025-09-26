@@ -1,0 +1,9 @@
+Data/*
+fmri_results/*
+output/*
+experiment_files/*
+notebooks_old
+notebooks_old/*
+masks/*
+subjects_list.csv
+figures

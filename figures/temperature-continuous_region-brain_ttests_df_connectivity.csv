@@ -1,0 +1,4 @@
+T,dof,alternative,p-val,CI95%,cohen-d,BF10,power,predictor
+0.1136,27,two-sided,0.9104,[-0.12  0.14],0.0215,0.202,0.0514,temperature
+0.0707,27,two-sided,0.9442,[-0.11  0.12],0.0134,0.201,0.0505,pain
+-0.3342,27,two-sided,0.7408,[-0.17  0.12],0.0632,0.211,0.062,temperature:pain
