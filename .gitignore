@@ -9,3 +9,4 @@ subjects_list.csv
 figures
 figures/*
 figures/*/*
+__pycache__
