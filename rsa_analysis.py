@@ -3,7 +3,13 @@
 '''
 functions for running RSA analysis
 
-Yiyu Wang 2025/03/27
+V1 -  2025/03/27
+V2 - 2026/12/03
+Yiyu Wang
+
+V2: Updated: behavioral (temperature / pain) RSMs can now be built directly from the
+behavioral CSVs with `load_behavioral_data`, in the same subject and trial order
+as the neural data, without first computing brain-spinal cord correlations.
 '''
 
 import os
@@ -29,11 +35,22 @@ import statsmodels.formula.api as smf
 import seaborn as sns
 import matplotlib.pyplot as plt
 import pickle
+from functools import lru_cache
+from sklearn.preprocessing import StandardScaler
+
+PAIN_RATING_CSV = 'Data/pain_ratings_trialwise.csv'
+TEMPERATURE_CSV = 'Data/temperature_trials_order.csv'
+
+
+@lru_cache(maxsize=None)
+def _read_csv_cached(path):
+    # behavioral CSVs are small and read many times; read each one once
+    return pd.read_csv(path)
 
 
 # load up pain rating
 def extract_pain_rating(s, trial_num):
-    pain_rating_df = pd.read_csv('Data/pain_ratings_trialwise.csv')
+    pain_rating_df = _read_csv_cached(PAIN_RATING_CSV)
     pain_rating = pain_rating_df.loc[trial_num-1, s]
     
     return pain_rating
@@ -59,6 +76,58 @@ def tertile_pain_rating(rating):
         raise ValueError("Rating must be between 0 and 10")
 
 
+def load_behavioral_data(subjects_list, n_trials=24,
+                         pain_csv=PAIN_RATING_CSV, temperature_csv=TEMPERATURE_CSV):
+    """
+    Build a trial-level behavioral table (subject, trial, temperature, pain_rating)
+    directly from the behavioral CSVs.
+
+    Rows are ordered exactly as `subjects_list` x trials 1..n_trials, i.e. the same
+    order used to build neural RSMs (e.g. f"{s}_trial-{trial}.csv"). Pass the result
+    to get_temperature_RSMs / get_pain_RSMs so that RSM i belongs to subjects_list[i]
+    and row/column j of every RSM is trial j+1.
+
+    This replaces the use of `preprocess_connectivity_data(brain, spine)` when only
+    the behavioral RSMs are needed: no brain/spinal cord files are read and no
+    correlations are computed.
+    """
+    pain_df = pd.read_csv(pain_csv)
+    temp_df = pd.read_csv(temperature_csv)
+
+    missing = [s for s in subjects_list if s not in pain_df.columns]
+    if missing:
+        raise KeyError(f'Subjects not found in {pain_csv}: {missing}')
+    if len(pain_df) < n_trials:
+        raise ValueError(f'{pain_csv} has {len(pain_df)} rows, expected at least {n_trials}')
+    if len(temp_df) < n_trials:
+        raise ValueError(f'{temperature_csv} has {len(temp_df)} rows, expected at least {n_trials}')
+
+    rows = []
+    for s in subjects_list:
+        for trial in range(1, n_trials + 1):
+            rows.append({'subject': s,
+                         'trial': trial,
+                         'temperature': temp_df.loc[trial - 1, 'trial'],
+                         'pain_rating': pain_df.loc[trial - 1, s]})
+    behav = pd.DataFrame(rows)
+
+    n_missing = behav['pain_rating'].isna().sum()
+    if n_missing:
+        print(f'Warning: {n_missing} missing pain ratings '
+              f'({behav.loc[behav.pain_rating.isna(), ["subject", "trial"]].values.tolist()})')
+    return behav
+
+
+def _subject_order(roi_data, subjects):
+    """Subjects to loop over: the given list if provided, else order of appearance."""
+    if subjects is None:
+        return list(roi_data.subject.unique())
+    missing = [s for s in subjects if s not in set(roi_data.subject)]
+    if missing:
+        raise KeyError(f'Subjects not found in data: {missing}')
+    return list(subjects)
+
+
 def get_activity_RSMs(roi_data):
     activity_RSMs = []
     for s in roi_data.subject.unique():
@@ -68,23 +137,25 @@ def get_activity_RSMs(roi_data):
         activity_RSMs.append(sub_data.transpose().corr())
     return activity_RSMs
 
-def get_temperature_RSMs(roi_data, which_diff='categorical'):
+def get_temperature_RSMs(roi_data, which_diff='categorical', subjects=None):
     temperature_RSMs = []
-    for s in roi_data.subject.unique():
+    for s in _subject_order(roi_data, subjects):
         sub_data = roi_data[roi_data.subject == s]
-        if which_diff == 'categoricavl':
+        if which_diff == 'categorical':
             temperature_RSM = 1 - (squareform(pdist(sub_data[['temperature']]) > 0).astype(np.int_))
         elif which_diff == 'continuous': # scale to 0, 0.5, 1
             temperature_RSM = 1 - (squareform(pdist(sub_data[['temperature']])))/2
+        else:
+            raise ValueError(f"which_diff must be 'categorical' or 'continuous', got {which_diff!r}")
         temperature_RSMs.append(temperature_RSM)
         
     return temperature_RSMs 
 
 
-def get_pain_RSMs(roi_data, metric='euclidean', scale = '01'):
+def get_pain_RSMs(roi_data, metric='euclidean', scale = '01', subjects=None):
     pain_RSMs = []
-    for s in roi_data.subject.unique():
-        sub_data = roi_data[roi_data.subject == s]
+    for s in _subject_order(roi_data, subjects):
+        sub_data = roi_data[roi_data.subject == s].copy()
         if scale == 'raw':
             sub_data.loc[:,'pain_rating'] = sub_data['pain_rating']
             pain_RSM = 10 - (squareform(pdist(sub_data[['pain_rating']], metric=metric)))
@@ -94,6 +165,8 @@ def get_pain_RSMs(roi_data, metric='euclidean', scale = '01'):
         elif scale == 'tertile':
             sub_data.loc[:,'pain_rating'] = sub_data['pain_rating'].apply(tertile_pain_rating)
             pain_RSM = 1 - (squareform(pdist(sub_data[['pain_rating']], metric=metric)))/2    
+        else:
+            raise ValueError(f"scale must be 'raw', '01' or 'tertile', got {scale!r}")
         
         pain_RSMs.append(pain_RSM) 
     return pain_RSMs
@@ -101,7 +174,7 @@ def get_pain_RSMs(roi_data, metric='euclidean', scale = '01'):
 
 # load up condition (temperature)
 def extract_temperature(trial_num):
-    condition_df = pd.read_csv('Data/temperature_trials_order.csv')
+    condition_df = _read_csv_cached(TEMPERATURE_CSV)
     temperature = condition_df.loc[trial_num-1, 'trial']
     return temperature
 
@@ -279,7 +352,6 @@ def rsa_mixedlm(df, subjects_list, save_dir, which_temp_difference='categorical'
 
     return rsa_df, results
 
-from sklearn.preprocessing import StandardScaler
 def rsa_simple_model_comparison(df, subjects_list, which_temp_difference='categorical', which_fmri = 'beta', metric='euclidean', save_dir = None, roi = "b'7Networks_LH_SomMot_1'", rating_scale='tertile'):
     if which_fmri == 'beta':
         roi_data = pd.read_csv(f'{save_dir}/roi-{roi}_data.csv')
